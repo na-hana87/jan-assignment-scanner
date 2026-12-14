@@ -44,9 +44,10 @@ h2 {
 }
 
 video {
+  display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
 }
 
 .scan-line {
@@ -106,6 +107,23 @@ button:disabled {
   padding: 15px;
   overflow-wrap: anywhere;
 }
+
+.zoom-area {
+  background: #263541;
+  border-radius: 9px;
+  padding: 12px;
+  margin-top: 12px;
+}
+
+.zoom-area label {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+
+.zoom-area input {
+  width: 100%;
+}
 </style>
 </head>
 
@@ -120,6 +138,11 @@ button:disabled {
 <div class="camera-box">
   <video id="video" autoplay muted playsinline webkit-playsinline></video>
   <div class="scan-line"></div>
+</div>
+
+<div class="zoom-area hidden" id="zoomArea">
+  <label id="zoomLabel">ズーム：1.0倍</label>
+  <input type="range" id="zoomSlider" min="1" max="3" step="0.1" value="1">
 </div>
 
 <button class="primary" id="startButton" onclick="startCamera()">
@@ -163,12 +186,17 @@ const startButton = document.getElementById("startButton");
 const retryButton = document.getElementById("retryButton");
 const resultArea = document.getElementById("resultArea");
 const resultBox = document.getElementById("result");
+const zoomArea = document.getElementById("zoomArea");
+const zoomSlider = document.getElementById("zoomSlider");
+const zoomLabel = document.getElementById("zoomLabel");
 
 let reader = null;
 let controls = null;
 let cameraStarting = false;
 let scanActive = false;
 let sending = false;
+let currentTrack = null;
+let zoomCapability = null;
 
 function validParentOrigin() {
   return /^https:\/\/(script\.google\.com|[a-z0-9-]+\.googleusercontent\.com)$/i
@@ -197,6 +225,69 @@ function sendToApp(type, data = {}) {
   return true;
 }
 
+async function applyCameraSettings() {
+  if (!currentTrack) return;
+
+  try {
+    const capabilities = currentTrack.getCapabilities
+      ? currentTrack.getCapabilities()
+      : {};
+
+    const advanced = {};
+
+    if (capabilities.focusMode &&
+        capabilities.focusMode.includes("continuous")) {
+      advanced.focusMode = "continuous";
+    }
+
+    if (Object.keys(advanced).length > 0 &&
+        currentTrack.applyConstraints) {
+      await currentTrack.applyConstraints({
+        advanced: [advanced]
+      });
+    }
+
+    zoomCapability = capabilities.zoom || null;
+
+    if (zoomCapability) {
+      const min = Math.max(1, zoomCapability.min || 1);
+      const max = Math.min(3, zoomCapability.max || 3);
+
+      zoomSlider.min = min;
+      zoomSlider.max = max;
+      zoomSlider.step = zoomCapability.step || 0.1;
+      zoomSlider.value = min;
+
+      zoomLabel.textContent = "ズーム：" +
+        Number(min).toFixed(1) + "倍";
+
+      zoomArea.classList.remove("hidden");
+    } else {
+      zoomArea.classList.add("hidden");
+    }
+
+  } catch (error) {
+    console.log("カメラ調整:", error);
+  }
+}
+
+zoomSlider.addEventListener("input", async () => {
+  if (!currentTrack || !zoomCapability) return;
+
+  const value = Number(zoomSlider.value);
+
+  zoomLabel.textContent =
+    "ズーム：" + value.toFixed(1) + "倍";
+
+  try {
+    await currentTrack.applyConstraints({
+      advanced: [{ zoom: value }]
+    });
+  } catch (error) {
+    console.log("ズーム変更:", error);
+  }
+});
+
 async function startCamera() {
   if (cameraStarting || sending) return;
 
@@ -209,6 +300,7 @@ async function startCamera() {
 
   resultArea.classList.add("hidden");
   resultBox.textContent = "";
+  zoomArea.classList.add("hidden");
 
   statusBox.textContent = "カメラを起動しています…";
 
@@ -249,14 +341,12 @@ async function startCamera() {
     startButton.classList.add("hidden");
 
     statusBox.textContent =
-      "背面カメラを起動しています。\nJANコード全体をカメラに映してください。";
+      "背面カメラを起動しています。\nJANコード全体を映してください。";
 
     const constraints = {
       audio: false,
       video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 }
+        facingMode: { ideal: "environment" }
       }
     };
 
@@ -264,43 +354,48 @@ async function startCamera() {
       constraints,
       video,
       (result, error) => {
-        if (!scanActive || sending) return;
+        if (!scanActive || sending || !result) return;
 
-        if (result) {
-          const code = String(result.getText() || "")
-            .replace(/\D/g, "");
+        const code = String(result.getText() || "")
+          .replace(/\D/g, "");
 
-          if (![8, 13].includes(code.length)) return;
+        if (![8, 13].includes(code.length)) return;
 
-          sending = true;
-          scanActive = false;
+        sending = true;
+        scanActive = false;
 
-          resultArea.classList.remove("hidden");
-          resultBox.textContent = code;
+        resultArea.classList.remove("hidden");
+        resultBox.textContent = code;
 
-          statusBox.textContent =
-            "JANコードを読み取りました。\n登録画面へ戻ります。";
+        statusBox.textContent =
+          "JANコードを読み取りました。\n登録画面へ戻ります。";
 
-          stopCamera(false);
+        stopCamera(false);
 
-          if (sendToApp("JAN_SCANNED", {
-            jan: code,
-            code: code
-          })) {
-            setTimeout(() => window.close(), 400);
-          } else {
-            statusBox.textContent +=
-              "\n登録画面への送信に失敗しました。";
-            sending = false;
-            retryButton.classList.remove("hidden");
-          }
+        if (sendToApp("JAN_SCANNED", {
+          jan: code,
+          code: code
+        })) {
+          setTimeout(() => window.close(), 400);
+        } else {
+          statusBox.textContent +=
+            "\n登録画面への送信に失敗しました。";
+          sending = false;
+          retryButton.classList.remove("hidden");
         }
       }
     );
 
+    if (video.srcObject) {
+      const tracks = video.srcObject.getVideoTracks();
+      currentTrack = tracks.length ? tracks[0] : null;
+    }
+
+    await applyCameraSettings();
+
     if (scanActive) {
       statusBox.textContent =
-        "カメラ起動完了。\nJANコード全体を赤い線付近に合わせてください。";
+        "カメラ起動完了。\nバーコード全体を映してください。\n少しずつ距離を変えてピントを合わせてください。";
     }
 
   } catch (error) {
@@ -358,6 +453,9 @@ async function stopCamera(showMessage) {
     });
   }
 
+  currentTrack = null;
+  zoomCapability = null;
+
   video.pause();
   video.srcObject = null;
 
@@ -366,6 +464,7 @@ async function stopCamera(showMessage) {
     statusBox.textContent = "カメラを停止しました。";
     startButton.classList.remove("hidden");
     retryButton.classList.add("hidden");
+    zoomArea.classList.add("hidden");
   }
 }
 
